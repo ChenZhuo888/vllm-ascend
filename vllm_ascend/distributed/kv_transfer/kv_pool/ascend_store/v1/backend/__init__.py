@@ -47,7 +47,6 @@ class LayerwiseAccessKind(Enum):
 class LayerwiseObjectFormat:
     """Wire-format requirements, available before importing a native adapter."""
 
-    global_layer_span: bool = False
     shared_context_shards: bool = False
     context_alignment_bytes: int = 1
 
@@ -56,7 +55,9 @@ GVA_SHARD_ALIGNMENT_BYTES = 2 * 1024 * 1024
 LAYERWISE_OBJECT_FORMATS = MappingProxyType(
     {
         "mooncake": LayerwiseObjectFormat(),
-        "memcache": LayerwiseObjectFormat(True, True, GVA_SHARD_ALIGNMENT_BYTES),
+        "memcache": LayerwiseObjectFormat(
+            shared_context_shards=True, context_alignment_bytes=GVA_SHARD_ALIGNMENT_BYTES
+        ),
     }
 )
 

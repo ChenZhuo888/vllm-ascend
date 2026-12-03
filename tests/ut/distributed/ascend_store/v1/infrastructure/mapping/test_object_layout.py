@@ -7,8 +7,8 @@ from itertools import permutations, product
 import numpy as np
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import MambaSpec
 
+from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec as MambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import PoolKey
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1.infrastructure.mapping import (

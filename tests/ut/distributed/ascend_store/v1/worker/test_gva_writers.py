@@ -88,7 +88,6 @@ def cluster(tp=2, pcp=1, dcp=2, put_step=2, *, separate_allocations=False):
                 topology,
                 config=replace(
                     topology.config,
-                    pp_partition=replace(topology.config.pp_partition, global_layer_count=7),
                     cp_partition=replace(
                         topology.config.cp_partition,
                         object_shard_count=dcp if shared else 1,
@@ -96,7 +95,6 @@ def cluster(tp=2, pcp=1, dcp=2, put_step=2, *, separate_allocations=False):
                     ),
                 ),
                 object_shard_index=member.dcp_rank if shared else 0,
-                stage_layer_start=3,
             )
             sdk = ByteCopySDK({} if separate_allocations else objects, readable)
             backend = native_backend("memcache", sdk)
@@ -199,7 +197,7 @@ def test_every_required_writer_fills_both_keys_before_publication_and_loads_its_
             assert len(keys) == 2 and set(keys) <= group.readable
             for block, key in zip((1, 2), keys, strict=True):
                 payload = b"".join(cache[block].numpy().tobytes() for cache in sources.values())
-                offset = topology.object_shard_index * GVA_SHARD_ALIGNMENT_BYTES + 3 * 32
+                offset = topology.object_shard_index * GVA_SHARD_ALIGNMENT_BYTES
                 assert group.objects[key].raw[offset : offset + len(payload)] == payload
                 assert channel.calls[0][key].address == ctypes.addressof(group.objects[key])
                 assert channel.calls[0][key].size == ctypes.sizeof(group.objects[key])

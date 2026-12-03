@@ -5,7 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-import vllm.v1.worker.kv_connector_model_runner_mixin as runner
+import vllm.v1.worker.gpu.kv_connector as runner
+from vllm.v1.outputs import KVConnectorOutput
 
 from tests.ut.distributed.ascend_store.v1.helpers import FakeLoadStartGate, make_worker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1.connector import AscendStoreV1Connector
@@ -26,9 +27,19 @@ def connect(worker, monkeypatch, *, layerwise=False, async_load=False):
     connector._grouped_cache = len(worker._topology.config.group_specs) > 1
     connector._pending_load_result = connector._connector_metadata = None
     connector._released_store_job_ids = set()
-    monkeypatch.setattr(runner, "get_kv_transfer_group", lambda: connector)
     monkeypatch.setattr(runner, "get_forward_context", lambda: None)
+    monkeypatch.setattr(runner, "is_forward_context_available", lambda: True)
     return connector
+
+
+def active_connector(connector):
+    # The fixtures already bound their cache tensors to the worker.
+    active = runner.ActiveKVConnector.__new__(runner.ActiveKVConnector)
+    active.kv_connector = connector
+    active._disabled = False
+    active._pending_load_kwargs = None
+    active._mrope_position_deltas = {}
+    return active
 
 
 def output(step=None, *, sync=False):
@@ -37,17 +48,18 @@ def output(step=None, *, sync=False):
     )
 
 
+def run_no_forward(active, step=None):
+    return active.no_forward(output(step)).kv_connector_output or KVConnectorOutput()
+
+
 @pytest.mark.parametrize("layerwise", (False, True))
-def test_real_no_forward_finalization_skips_wait_for_save(monkeypatch, layerwise):
+def test_real_no_forward_finalization_clears_empty_step(monkeypatch, layerwise):
     record = Mock(side_effect=AssertionError("An empty step has no source to record"))
     worker, resources, _ = make_worker(layerwise=layerwise, source_ready_event_factory=record)
     connector = connect(worker, monkeypatch, layerwise=layerwise)
-    monkeypatch.setattr(connector, "wait_for_save", Mock(side_effect=AssertionError("No-forward skips this hook")))
     try:
-        connector.handle_preemptions(KVTransferStep())
-        with runner.KVConnectorModelRunnerMixin._get_kv_connector_output(output(), wait_for_save=False) as result:
-            pass
-        assert result.finished_recving == set()
+        result = run_no_forward(active_connector(connector))
+        assert not result.finished_recving
         assert result.invalid_block_ids == set()
         assert connector._connector_metadata is None and worker._step is None
         if layerwise:
@@ -61,6 +73,7 @@ def test_real_no_forward_finalization_skips_wait_for_save(monkeypatch, layerwise
 def test_async_load_finishes_after_clear_and_is_collected_by_next_empty_step(monkeypatch):
     worker, resources, backend = make_worker(async_load=True)
     connector = connect(worker, monkeypatch, async_load=True)
+    active = active_connector(connector)
     entered, release = threading.Event(), threading.Event()
     load = backend.load
 
@@ -72,20 +85,17 @@ def test_async_load_finishes_after_clear_and_is_collected_by_next_empty_step(mon
     monkeypatch.setattr(backend, "load", blocked_load)
     step = KVTransferStep((LoadCommand("late", 0, 4, ((1,),), (b"a",)),))
     try:
-        with runner.KVConnectorModelRunnerMixin._get_kv_connector_output(output(step), wait_for_save=False) as result:
-            pass
+        result = run_no_forward(active, step)
         assert entered.wait(2)
-        assert result.finished_recving == set()
+        assert not result.finished_recving
         assert worker._step is None and worker.load._pending
         completion = worker.load._pending[0].completion
         assert not completion.done()
         release.set()
         completion.result(timeout=2)
         for expected in ({"late"}, set()):
-            connector.handle_preemptions(KVTransferStep())
-            with runner.KVConnectorModelRunnerMixin._get_kv_connector_output(output(), wait_for_save=False) as result:
-                pass
-            assert result.finished_recving == expected
+            result = run_no_forward(active)
+            assert set(result.finished_recving or ()) == expected
             assert not result.invalid_block_ids
         assert not worker.load._pending
     finally:
@@ -137,15 +147,15 @@ def test_forward_exception_remains_primary_and_aborts_before_later_hooks(monkeyp
         StoreCommandBatch((RangeStoreCommand("s", 0, 4, ((2,),), (b"b",), 4, 17),)),
     )
     error = ValueError("forward failed")
-    with (
-        pytest.raises(ValueError) as raised,
-        runner.KVConnectorModelRunnerMixin._get_kv_connector_output(
-            output(step, sync=sync), defer_finalize=defer_finalize
-        ),
-    ):
-        if sync:
-            connector.wait_for_layer_load(next(iter(worker.context.layer_ids_by_name)))
-        raise error
+    active = active_connector(connector)
+    active.pre_forward(output(step, sync=sync))
+    with pytest.raises(ValueError) as raised:
+        try:
+            if sync:
+                connector.wait_for_layer_load(next(iter(worker.context.layer_ids_by_name)))
+            raise error
+        finally:
+            active.post_forward(set(), defer_finalize=defer_finalize)
     assert raised.value is error
     assert connector._connector_metadata is None and worker._step is None
     assert not worker._executor.active
@@ -158,15 +168,15 @@ def test_forward_exception_remains_primary_and_aborts_before_later_hooks(monkeyp
 def test_ready_store_on_no_forward_step_reports_source_release_without_wait_for_save(monkeypatch):
     worker, resources, backend = make_worker()
     connector = connect(worker, monkeypatch)
+    active = active_connector(connector)
     command = RangeStoreCommand("ready", 0, 4, ((1,),), (b"a",), 4, 17)
     step = KVTransferStep(store=StoreCommandBatch(source_ready_commands=(command,)))
     try:
-        with runner.KVConnectorModelRunnerMixin._get_kv_connector_output(output(step), wait_for_save=False):
-            pass
-        worker.store._pending[0].completion.result(timeout=2)
-        connector.handle_preemptions(KVTransferStep())
-        with runner.KVConnectorModelRunnerMixin._get_kv_connector_output(output(), wait_for_save=False) as result:
-            pass
+        result = run_no_forward(active, step)
+        if worker.store._pending:
+            worker.store._pending[0].completion.result(timeout=2)
+        if result.kv_connector_worker_meta is None:
+            result = run_no_forward(active)
         assert result.kv_connector_worker_meta.released_store_jobs == {17: 1}
         assert connector.build_connector_worker_meta() is None
         assert any(call[0] == "put" for call in backend.calls)
@@ -197,11 +207,8 @@ def test_sync_load_start_failure_aborts_even_before_model_runner_enters_finally(
     error = RuntimeError("load opening failed")
     monkeypatch.setattr(backend, "start_key_range_load", Mock(side_effect=error))
     step = KVTransferStep((LoadCommand("r", 0, 4, ((1,),), (b"a",)),))
-    with (
-        pytest.raises(RuntimeError) as raised,
-        runner.KVConnectorModelRunnerMixin._get_kv_connector_output(output(step, sync=True)),
-    ):
-        pytest.fail("Forward must not run after Load startup failed")
+    with pytest.raises(RuntimeError) as raised:
+        active_connector(connector).pre_forward(output(step, sync=True))
     assert raised.value is error
     assert connector._connector_metadata is None and worker._step is None
     assert not worker._executor.active

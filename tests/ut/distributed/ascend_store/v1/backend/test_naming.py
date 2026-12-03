@@ -4,10 +4,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 
 from tests.ut.distributed.ascend_store import test_layerwise_keys as legacy_cases
 from tests.ut.distributed.ascend_store.v1.helpers import make_pool_config
+from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata
@@ -53,7 +53,7 @@ def test_compiled_keys_match_legacy_and_do_not_reread_inputs(backend, legacy, pp
     monkeypatch.setattr(legacy, "bind_layerwise_keys", fail)
     builder = backend.create_key_builder(config, cache, pool)
     config.parallel_config.pipeline_parallel_size = 99
-    config.model_config.compute_hash = fail
+    config.model_config.compile_factors = fail
     cache.kv_cache_groups[0].layer_names.append("changed")
     for name in ("_full_key_prefix",) if backend is memcache else ("_block_key_prefix", "_hybrid_key_prefix"):
         monkeypatch.setattr(backend, name, fail)
@@ -75,12 +75,12 @@ def test_compiled_keys_match_legacy_and_do_not_reread_inputs(backend, legacy, pp
 
 def test_mooncake_identity_normalizes_cache_size_and_group_representation(naming_case):
     class CacheConfig(SimpleNamespace):
-        def compute_hash(self):
-            return f"block-size:{self.block_size}"
+        def compile_factors(self):
+            return {"block_size": self.block_size}
 
     config, cache, pool = naming_case
     config.cache_config = CacheConfig(block_size=128, cache_dtype="auto")
-    config.speculative_config = SimpleNamespace(compute_hash=lambda: "draft-model")
+    config.speculative_config = SimpleNamespace(compile_factors=lambda: {"model": "draft-model"})
     expected = MooncakeBackend.bind_layerwise_keys(
         vllm_config=config,
         kv_cache_config=cache,
@@ -102,7 +102,7 @@ def test_mooncake_identity_normalizes_cache_size_and_group_representation(naming
         assert map_keys(builder(KeyMetadata("model", 1, 0, 1, group)), ("a",)) == (
             expected.make_full_key(group, "a", 1, 1),
         )
-    config.speculative_config.compute_hash = lambda: "different-draft"
+    config.speculative_config.compile_factors = lambda: {"model": "different-draft"}
     changed = mooncake.create_key_builder(config, cache, pool)
     assert changed.prefixes_by_group_stage != builder.prefixes_by_group_stage
 

@@ -5,9 +5,11 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheSpec, MambaSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from tests.ut.distributed.ascend_store.v1.helpers import make_pool_config
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, SlidingWindowSpec
+from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec as MambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1.infrastructure.configuration import KVPoolConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1.protocol.messages import (
     LookupResult,

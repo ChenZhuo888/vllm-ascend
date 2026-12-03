@@ -11,31 +11,37 @@ this module.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
-from typing import TypeAlias, cast
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 import numpy as np
 from numpy.typing import NDArray
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_coordinator import SpecGroup
 from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SingleTypeKVCacheManager
-from vllm.v1.kv_cache_interface import (
+from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
+
+from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
-    KVCacheSpec,
-    MambaSpec,
+    KVCacheSpecRegistry,
     UniformTypeKVCacheSpecs,
 )
-from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
-
+from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     block_hash_to_bytes,
     get_block_hashes,
 )
+from vllm_ascend.utils import vllm_version_is
 
 from ..protocol.messages import TailKeyBoundary
 from .topology import KVPoolGroupTopology
+
+if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import ManagerConfig
+
+if not vllm_version_is("0.34.0"):
+    from vllm_ascend.core.kv_cache_compat import legacy_manager_config
 
 BlockHashes = Sequence[BlockHash | str]
 LookupChunkRanges: TypeAlias = tuple[
@@ -78,6 +84,7 @@ class ExternalCachedBlockPool:
         # Load uses cached_hashes=None to select required blocks at an already confirmed endpoint.
         self._cached_hashes = cached_hashes
         self.hash_block_size = hash_block_size
+        self.num_hash_lookahead_tokens = 0
         self.null_block = KVCacheBlock(block_id=0)
         self._present_block = KVCacheBlock(block_id=1)
 
@@ -100,6 +107,37 @@ class ExternalCachedBlockPool:
 # =============================================================================
 #
 # Bind each cache type's Manager once, then reconcile its results through a shared cache view.
+
+
+@dataclass(frozen=True, slots=True)
+class ManagerBinding:
+    spec: KVCacheSpec
+    group_ids: list[int]
+    manager_cls: type[SingleTypeKVCacheManager]
+    use_eagle: bool
+    manager_config: ManagerConfig | None
+
+
+def resolve_cache_manager(
+    spec: KVCacheSpec, manager_config: ManagerConfig | None
+) -> tuple[type[SingleTypeKVCacheManager], ManagerConfig | None]:
+    if not vllm_version_is("0.34.0"):
+        policy = manager_config if manager_config is not None else legacy_manager_config(spec)
+        return policy.manager_cls, policy
+    manager_cls = KVCacheSpecRegistry.get_manager_class(spec)
+    if manager_cls is None:
+        raise ValueError(f"No vLLM KV cache manager is registered for {type(spec).__name__}")
+    return manager_cls, None
+
+
+def _manager_kwargs(
+    spec: KVCacheSpec,
+    manager_config: ManagerConfig | None,
+    **release_kwargs: Any,
+) -> dict[str, Any]:
+    if manager_config is None:
+        return {"kv_cache_spec": spec, **release_kwargs}
+    return {"block_size": spec.block_size, "manager_config": manager_config}
 
 
 class Coordinator:
@@ -126,36 +164,42 @@ class Coordinator:
             for group in groups
         )
         # Ordered observations already encode standard Full Attention's contiguous-prefix rule.
-        self._contiguous_full_attention = bool(groups) and all(group.kv_cache_spec.prefix_cacheable for group in groups)
+        self._contiguous_full_attention = bool(groups) and all(
+            is_prefix_cacheable(group.kv_cache_spec) for group in groups
+        )
         self._contiguous_full_attention &= all(
-            isinstance(binding.spec, FullAttentionSpec)
-            and binding.manager_cls is FullAttentionManager
+            binding.manager_cls is FullAttentionManager
             and binding.spec.block_size == scheduler_block_size == hash_block_size
             for binding in self.manager_groups
         )
 
-    def _bind_managers(self, use_eagle: bool) -> tuple[SpecGroup, ...]:
-        bindings: list[SpecGroup] = []
+    def _bind_managers(self, use_eagle: bool) -> tuple[ManagerBinding, ...]:
+        bindings: list[ManagerBinding] = []
         for group_index, group in enumerate(self.groups):
-            if not group.kv_cache_spec.prefix_cacheable:
+            if not is_prefix_cacheable(group.kv_cache_spec):
                 continue
             spec = _unwrap_spec(group.kv_cache_spec)
-            manager_cls = KVCacheSpecRegistry.get_manager_class(spec)
-            if manager_cls is None:
-                raise ValueError(f"No vLLM KV cache manager is registered for {type(spec).__name__}")
+            manager_cls, manager_config = resolve_cache_manager(spec, group.manager_config)
             for index, binding in enumerate(bindings):
-                if binding.spec == spec:
+                if binding.spec == spec and binding.manager_config == manager_config:
                     assert manager_cls is binding.manager_cls, "Expected same manager for identical KV cache specs."
                     binding.group_ids.append(group_index)
                     if group.is_eagle_group and not binding.use_eagle:
-                        bindings[index] = binding._replace(use_eagle=True)
+                        bindings[index] = replace(binding, use_eagle=True)
                     break
             else:
-                bindings.append(SpecGroup(spec, [group_index], manager_cls, group.is_eagle_group))
+                bindings.append(ManagerBinding(spec, [group_index], manager_cls, group.is_eagle_group, manager_config))
         if use_eagle and not any(binding.use_eagle for binding in bindings):
-            bindings = [binding._replace(use_eagle=True) for binding in bindings]
+            bindings = [replace(binding, use_eagle=True) for binding in bindings]
         # Find Attention coverage before a checkpoint can move the endpoint inside its last object.
-        return tuple(sorted(bindings, key=lambda binding: not isinstance(binding.spec, FullAttentionSpec)))
+        return tuple(
+            sorted(
+                bindings,
+                key=lambda binding: (
+                    binding.manager_cls is not FullAttentionManager and not isinstance(binding.spec, FullAttentionSpec)
+                ),
+            )
+        )
 
     @property
     def contiguous_lookup(self) -> bool:
@@ -173,8 +217,7 @@ class Coordinator:
                 start_block=0,
                 end_block=num_chunks,
                 alignment_tokens=self.scheduler_block_size,
-                kv_cache_spec=binding.spec,
-                use_eagle=False,
+                **_manager_kwargs(binding.spec, binding.manager_config, use_eagle=False),
                 retention_interval=None,
                 reachable_boundaries=(),
                 dcp_world_size=1,
@@ -281,7 +324,7 @@ class Coordinator:
         hit_hash_index = hit_length // self.hash_block_size - 1
         boundaries = []
         for group_index, group in enumerate(self.groups):
-            if not group.kv_cache_spec.prefix_cacheable:
+            if not is_prefix_cacheable(group.kv_cache_spec):
                 continue
             boundary_token = hit_length
             if not cached_block_pool.contains(group_index, block_hashes[hit_hash_index]):
@@ -306,7 +349,7 @@ class Coordinator:
         load_end = cdiv(end_token, alignment) * alignment
         masks: list[ChunkMask] = [()] * len(self.groups)
         for binding in self.manager_groups:
-            if isinstance(binding.spec, FullAttentionSpec) and binding.manager_cls is FullAttentionManager:
+            if binding.manager_cls is FullAttentionManager:
                 for group_index in binding.group_ids:
                     masks[group_index] = None
                 continue
@@ -315,8 +358,7 @@ class Coordinator:
                 max_length=load_end,
                 kv_cache_group_ids=binding.group_ids,
                 block_pool=cast(BlockPool, cached_block_pool),
-                kv_cache_spec=binding.spec,
-                drop_eagle_block=False,
+                **_manager_kwargs(binding.spec, binding.manager_config, drop_eagle_block=False),
                 alignment_tokens=alignment,
             )
             if hit_length < end_token:
@@ -339,6 +381,7 @@ class Coordinator:
                 num_prompt_tokens,
                 alignment_tokens=self.scheduler_block_size,
                 use_eagle=binding.use_eagle,
+                manager_config=binding.manager_config,
                 retention_interval=self.retention_interval,
                 start_block=max(start_token // binding.spec.block_size, 0),
             )
@@ -359,15 +402,16 @@ class Coordinator:
             previous_length = hit_length
             for binding in self.manager_groups:
                 # The frontier only shrinks: Attention coverage already proved in the first pass remains valid.
-                if not first_pass and isinstance(binding.spec, FullAttentionSpec):
+                if not first_pass and (
+                    binding.manager_cls is FullAttentionManager or isinstance(binding.spec, FullAttentionSpec)
+                ):
                     continue
                 _, hit_length = binding.manager_cls.find_longest_cache_hit(
                     block_hashes=block_hashes,
                     max_length=hit_length,
                     kv_cache_group_ids=binding.group_ids,
                     block_pool=cast(BlockPool, cached_block_pool),
-                    kv_cache_spec=binding.spec,
-                    drop_eagle_block=False,
+                    **_manager_kwargs(binding.spec, binding.manager_config, drop_eagle_block=False),
                     alignment_tokens=alignment_tokens,
                 )
                 if hit_length == 0:
@@ -414,11 +458,12 @@ def store_group_mask(
     alignment_tokens: int,
     use_eagle: bool,
     retention_interval: int | None,
+    manager_config: ManagerConfig | None = None,
     start_block: int = 0,
 ) -> ChunkMask:
     """Share upstream Store retention between source leases and Worker selection."""
 
-    if not spec.prefix_cacheable or isinstance(spec, MambaSpec):
+    if not is_prefix_cacheable(spec) or isinstance(spec, MambaSpec):
         return ()
     if end_token % alignment_tokens:
         return None
@@ -426,8 +471,7 @@ def store_group_mask(
         start_block=start_block,
         end_block=end_token // spec.block_size,
         alignment_tokens=alignment_tokens,
-        kv_cache_spec=spec,
-        use_eagle=use_eagle,
+        **_manager_kwargs(spec, manager_config, use_eagle=use_eagle),
         retention_interval=retention_interval,
         reachable_boundaries=(num_prompt_tokens - 1,),
         dcp_world_size=1,

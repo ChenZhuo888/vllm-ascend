@@ -99,7 +99,7 @@ def test_gva_revoke_preserves_duplicate_or_replacement_writers_object(native_bac
 
 def test_gva_revoke_does_not_initialize_a_lazy_client():
     with (
-        patch.object(memcache_adapter, "_is_device_sdma", return_value=True),
+        patch.object(memcache_adapter, "_get_memcache_protocol", return_value="device_sdma"),
         patch.object(MemcacheBackend, "_setup_store") as initialize,
     ):
         backend = MemcacheBackend(SimpleNamespace(data_parallel_size=1), device_id=0, init_bm=False, lazy_init=True)

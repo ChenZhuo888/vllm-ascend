@@ -5,15 +5,10 @@ from dataclasses import replace
 import pytest
 import torch
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.kv_cache_interface import (
-    ChunkedLocalAttentionSpec,
-    FullAttentionSpec,
-    MambaSpec,
-    RSWASpec,
-    SlidingWindowSpec,
-)
 
 from tests.ut.distributed.ascend_store.v1.scheduler.fixtures import FakeBlockPool, make_config
+from vllm_ascend.core.kv_cache_compat import ChunkedLocalAttentionSpec, FullAttentionSpec, RSWASpec, SlidingWindowSpec
+from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec as MambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1.protocol.messages import (
     CheckpointStoreCommand,
     RangeStoreCommand,

@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import attention_fence
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionComputeStartGate
 
 
@@ -52,3 +53,26 @@ def test_normal_gate_wait_still_synchronizes_the_recorded_device_event(monkeypat
     gate.cancel()
     assert gate.wait(timeout=0)
     event.synchronize.assert_called_once()
+
+
+def test_load_boundary_keeps_v1_transfers_gated_until_attention(monkeypatch):
+    load_event, compute_event, started = Mock(), Mock(), Mock()
+    monkeypatch.setattr(
+        torch, "npu", SimpleNamespace(Event=Mock(side_effect=[load_event, compute_event]), current_stream=lambda: 7)
+    )
+    monkeypatch.setattr(attention_fence, "_attention_load_gate", None)
+    monkeypatch.setattr(attention_fence, "_attention_compute_start_gate", None)
+    load_gate = attention_fence.reset_attention_load_gate()
+    compute_gate = attention_fence.reset_attention_compute_start_gate()
+    compute_gate.on_start = started
+
+    attention_fence.record_attention_load_kv()
+
+    assert load_gate.wait(timeout=0)
+    assert not compute_gate.wait(timeout=0)
+    started.assert_not_called()
+    with attention_fence.attention_transfer_window():
+        assert compute_gate.wait(timeout=0)
+        started.assert_called_once()
+    load_event.record.assert_called_once_with(7)
+    compute_event.record.assert_called_once_with(7)

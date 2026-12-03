@@ -2,31 +2,33 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
-from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_cache_spec
-from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
+from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs, get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     infer_dcp_mismatch_info,
     infer_tp_mismatch_info,
     uses_hybrid_kv_cache,
 )
+from vllm_ascend.utils import vllm_version_is
 
 from ...layerwise.layerwise_cache_layout import (
-    build_layerwise_reuse_layout,
+    LayerwiseCacheConfig,
     get_layerwise_kv_cache_specs,
-    get_layerwise_reuse_config,
+    get_physical_layer_index,
 )
-from ..backend import BACKEND_IMPORTS, LAYERWISE_OBJECT_FORMATS
+from ..backend import BACKEND_IMPORTS, LAYERWISE_ACCESS, LAYERWISE_OBJECT_FORMATS, LayerwiseAccessKind
 from .topology import CPPartitionSpec, PPPartitionSpec, TPPartitionSpec
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, ManagerConfig
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +77,7 @@ class KVPoolConfig:
     lookup_rpc_timeout_ms: int
     store_prefill_enabled: bool = True
     enable_kv_events: bool = False
+    group_manager_configs: tuple[ManagerConfig | None, ...] = ()
 
     @property
     def has_private_state(self) -> bool:
@@ -107,15 +110,17 @@ def resolve_kv_pool_config(vllm_config: VllmConfig, kv_cache_config: KVCacheConf
     cache_groups = kv_cache_config.kv_cache_groups
     use_hybrid = uses_hybrid_kv_cache(vllm_config.scheduler_config, cache_groups)
     speculative_config = vllm_config.speculative_config
-    use_eagle = speculative_config is not None and speculative_config.use_eagle()
+    use_eagle = vllm_version_is("0.34.0") and speculative_config is not None and speculative_config.use_eagle()
     transfer_group_ids = _resolve_transfer_group_ids(kv_cache_config)
     parallel_config = vllm_config.parallel_config
     dcp_size = parallel_config.decode_context_parallel_size
-    group_specs = tuple(resolve_dcp_kv_cache_spec(group.kv_cache_spec, dcp_size) for group in cache_groups)
+    group_specs = tuple(_resolve_dcp_layout(get_group_layout(group), dcp_size) for group in cache_groups)
     align_state_group_ids = frozenset(
         group_id for group_id, spec in enumerate(group_specs) if kv_cache_spec_uses_align_state(spec)
     )
-    eagle_group_ids = frozenset(group_id for group_id, group in enumerate(cache_groups) if group.is_eagle_group)
+    eagle_group_ids = frozenset(
+        group_id for group_id, group in enumerate(cache_groups) if getattr(group, "is_eagle_group", False)
+    )
 
     use_mla = model_config.use_mla
     num_kv_heads = 1 if use_mla else model_config.get_total_num_kv_heads()
@@ -160,7 +165,23 @@ def resolve_kv_pool_config(vllm_config: VllmConfig, kv_cache_config: KVCacheConf
         enable_kv_events=bool(
             getattr(vllm_config, "kv_events_config", None) and vllm_config.kv_events_config.enable_kv_cache_events
         ),
+        group_manager_configs=tuple(getattr(group, "manager_config", None) for group in cache_groups),
     )
+
+
+def _resolve_dcp_layout(spec: KVCacheSpec, dcp_size: int) -> KVCacheSpec:
+    if dcp_size == 1 or not spec.dcp_sharded:
+        return spec
+    block_size = spec.block_size * dcp_size
+    if isinstance(spec, UniformTypeKVCacheSpecs):
+        return replace(
+            spec,
+            block_size=block_size,
+            kv_cache_specs={
+                name: _resolve_dcp_layout(layout, dcp_size) for name, layout in spec.kv_cache_specs.items()
+            },
+        )
+    return spec.copy_with_new_block_size(block_size)
 
 
 def _boolean_option(extra_config: dict[str, Any], name: str, *, default: bool = False) -> bool:
@@ -196,14 +217,17 @@ def _resolve_transfer_group_ids(kv_cache_config: KVCacheConfig) -> tuple[int, ..
     """Project explicitly enabled groups onto prefix-cacheable external objects."""
 
     cache_groups = kv_cache_config.kv_cache_groups
-    transfer_group_ids = tuple(
-        group_id
-        for group_id in kv_cache_config.transfer_group_ids
-        if is_prefix_cacheable(cache_groups[group_id].kv_cache_spec)
-    )
+    transfer_group_ids = []
+    for group_id in kv_cache_config.transfer_group_ids:
+        group = cache_groups[group_id]
+        prefix_cacheable = getattr(group, "prefix_cacheable", None)
+        if prefix_cacheable is None:
+            prefix_cacheable = is_prefix_cacheable(get_group_layout(group))
+        if prefix_cacheable:
+            transfer_group_ids.append(group_id)
     if not transfer_group_ids:
         raise ValueError("AscendStore requires at least one transferable prefix-cacheable KV cache group")
-    return transfer_group_ids
+    return tuple(transfer_group_ids)
 
 
 def kv_cache_spec_uses_align_state(kv_cache_spec: KVCacheSpec) -> bool:
@@ -213,7 +237,7 @@ def kv_cache_spec_uses_align_state(kv_cache_spec: KVCacheSpec) -> bool:
         specs = kv_cache_spec.kv_cache_specs.values()
     else:
         specs = (kv_cache_spec,)
-    return any(isinstance(spec, MambaSpec) and spec.mamba_cache_mode == "align" for spec in specs)
+    return any(isinstance(spec, MambaSpec) and getattr(spec, "mamba_cache_mode", None) == "align" for spec in specs)
 
 
 def resolve_tp_partition(vllm_config: VllmConfig, num_kv_heads: int, use_mla: bool) -> TPPartitionSpec:
@@ -292,10 +316,9 @@ def resolve_object_partitions(
     if not use_layerwise:
         return PPPartitionSpec(target_layer_counts), CPPartitionSpec(pcp_size, dcp_size)
     object_format = LAYERWISE_OBJECT_FORMATS[backend_name]
-    global_layers = vllm_config.model_config.get_total_num_hidden_layers() if object_format.global_layer_span else None
     shared = object_format.shared_context_shards and dcp_size > 1 and (put_step > 1 or pcp_size > 1)
     return (
-        PPPartitionSpec(target_layer_counts, global_layers),
+        PPPartitionSpec(target_layer_counts),
         CPPartitionSpec(
             pcp_size,
             dcp_size,
@@ -404,15 +427,27 @@ def _uses_layerwise_buffer_reuse(
     vllm_config: VllmConfig,
     kv_cache_config: KVCacheConfig,
 ) -> bool:
-    layout_config = get_layerwise_reuse_config(vllm_config.kv_transfer_config)
-    if layout_config is None:
+    extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+    backend = str(extra_config.get("backend", "mooncake")).strip().lower()
+    if LAYERWISE_ACCESS.get(backend) != LayerwiseAccessKind.GVA:
         return False
+    if extra_config.get("layerwise_num_shared_buffers") is None:
+        return False
+
     base_layers = vllm_config.model_config.get_num_layers(vllm_config.parallel_config)
-    return build_layerwise_reuse_layout(
-        get_layerwise_kv_cache_specs(kv_cache_config),
-        base_layers,
-        layout_config,
-    ).has_layer_reuse
+    main_specs: dict[int, KVCacheSpec] = {}
+    for name, spec in get_layerwise_kv_cache_specs(kv_cache_config).items():
+        if name.endswith(".indexer.k_cache"):
+            continue
+        layer = get_physical_layer_index(name, base_layers)
+        if layer not in main_specs or name.endswith(".attn"):
+            main_specs[layer] = spec
+    layers = sorted(main_specs)
+    settings = LayerwiseCacheConfig.parse(len(layers), extra_config)
+    independent_layers = set(settings.independent_layers)
+    reused = Counter(main_specs[layer] for index, layer in enumerate(layers) if index not in independent_layers)
+    assert settings.num_shared_buffers is not None
+    return any(count > settings.num_shared_buffers for count in reused.values())
 
 
 def _kv_cache_spec_contains_mamba(kv_cache_spec: KVCacheSpec) -> bool:

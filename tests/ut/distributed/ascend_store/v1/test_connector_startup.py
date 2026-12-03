@@ -10,14 +10,12 @@ from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.model_executor.models.config import HybridAttentionMambaModelConfig
 from vllm.platforms.interface import Platform
-from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
 from tests.ut.distributed.ascend_store.v1.construction_fixtures import create_scheduler, create_worker
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
+from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec as MambaSpec
 from vllm_ascend.distributed.kv_transfer import register_connector
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
-    get_layerwise_reuse_config,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1 import connector
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1 import connector as connector_module
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1.infrastructure import (
@@ -27,6 +25,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1.infrastructure.
     resolve_kv_pool_config,
 )
 from vllm_ascend.platform import NPUPlatform
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture
@@ -101,23 +100,33 @@ def test_hybrid_startup_aligns_mamba_before_v1_admission(configuration_case, mon
     HybridAttentionMambaModelConfig.verify_and_update_config(config)
     monkeypatch.setattr(Platform, "update_block_size_for_backend", classmethod(lambda cls, config: None))
     NPUPlatform.update_block_size_for_backend(config)
-    assert config.cache_config.mamba_cache_mode == "align"
-    assert config.cache_config.mamba_block_size == config.cache_config.block_size
+    release = vllm_version_is("0.34.0")
+    if release:
+        assert config.cache_config.mamba_cache_mode == "align"
+    align = release or prefix_caching
+    expected_block_size = config.cache_config.block_size if align else config.model_config.max_model_len
+    assert config.cache_config.mamba_block_size == expected_block_size
     state = MambaSpec(
         block_size=config.cache_config.mamba_block_size,
         shapes=((1,),),
         dtypes=(torch.float32,),
-        mamba_cache_mode=config.cache_config.mamba_cache_mode,
+        mamba_cache_mode="align" if align else "none",
     )
-    cache.kv_cache_groups.append(SimpleNamespace(kv_cache_spec=state, is_eagle_group=False))
+    cache.kv_cache_groups.append(KVCacheGroupSpec(["layers.1.mamba"], state))
     cache.transfer_group_ids = (0, 1)
     if nested:
         child = config.kv_transfer_config.kv_connector_extra_config["connectors"][0]
         config.kv_transfer_config = KVTransferConfig(**child)
     resolved = resolve_kv_pool_config(config, cache)
-    configuration_module.validate_kv_pool_config(config, cache, resolved)
-    assert resolved.hash_block_size == config.cache_config.block_size
-    assert resolved.align_state_group_ids == frozenset({1})
+    if align:
+        configuration_module.validate_kv_pool_config(config, cache, resolved)
+        assert resolved.hash_block_size == config.cache_config.block_size
+        assert resolved.align_state_group_ids == frozenset({1})
+    else:
+        assert resolved.transfer_group_ids == (0, 1)
+        assert not resolved.align_state_group_ids
+        with pytest.raises(ValueError, match="must be a multiple of hash block size"):
+            configuration_module.validate_kv_pool_config(config, cache, resolved)
 
 
 @pytest.mark.parametrize("nested", (False, True))
@@ -126,7 +135,6 @@ def test_registered_v1_rejects_shared_layerwise_buffers_before_binding(configura
     config, cache = configuration_case
     extra = {"backend": "memcache", "use_layerwise": True, "layerwise_num_shared_buffers": 2}
     config.kv_transfer_config = transfer_config("AscendStoreV1Connector", nested=nested, extra=extra)
-    assert get_layerwise_reuse_config(config.kv_transfer_config) == extra
     if nested:
         child = config.kv_transfer_config.kv_connector_extra_config["connectors"][0]
         config.kv_transfer_config = KVTransferConfig(**child)

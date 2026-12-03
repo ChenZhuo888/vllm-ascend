@@ -8,13 +8,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    MambaSpec,
-    UniformTypeKVCacheSpecs,
-    compute_layer_kv_cache_shape_bytes,
-)
+from vllm.v1.kv_cache_interface import compute_layer_kv_cache_shape_bytes
 
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, UniformTypeKVCacheSpecs
+from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec as MambaSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1.infrastructure.mapping import (
@@ -41,12 +38,10 @@ def make_case(*, layout="NHD", layers=(0, 1, 2, 3), head_partition_count=2, pp_c
             tp_partition=SimpleNamespace(
                 tp_mismatch=head_partition_count > 1, key_slices_per_rank=head_partition_count
             ),
-            pp_partition=SimpleNamespace(global_layer_count=None, target_layer_counts=pp_counts),
+            pp_partition=SimpleNamespace(target_layer_counts=pp_counts),
             cp_partition=SimpleNamespace(object_shard_count=1, shard_alignment_bytes=1, dcp_size=2, pcp_size=2),
         ),
         transfer_groups=(group,),
-        stage_layer_start=0,
-        stage_layer_count=len(layers),
         object_shard_index=0,
         pcp_rank=1,
     )
@@ -94,7 +89,7 @@ def test_partition_keys_and_layer_payloads(layout, head_partition_count, pp_coun
         layout=layout, head_partition_count=head_partition_count, pp_counts=pp_counts, kernels=kernels, padding=padding
     )
     keys, local, layer_slices = build_mappings(topology, caches, group_id=3, kv_cache_layout=layout, layerwise=True)
-    remote = build_gva_remote(topology, local, layer_slices)
+    remote = build_gva_remote(topology, local)
     expected_pp = ((0, (0, 1, 2, 3)),) if pp_counts is None else ((0, (0,)), (2, (1, 2, 3)))
     identities = [(pp, 1, head_partition_count + head) for pp, _ in expected_pp for head in range(head_partition_count)]
     assert list(keys) == list(local) == identities
@@ -200,18 +195,14 @@ def test_uniform_and_mixed_geometry_preserves_layer_bytes(vary_stride, vary_leng
 @pytest.mark.parametrize("layout", ("NHD", "HND"))
 def test_key_range_and_gva_have_distinct_remote_placement(layout):
     topology, caches = make_case(layout=layout, layers=(3, 4), kernels=2, padding=1)
-    topology.config.pp_partition.global_layer_count = 7
-    topology.stage_layer_start = 3
     topology.config.cp_partition.object_shard_count = 2
     topology.config.cp_partition.shard_alignment_bytes = 1024
     topology.object_shard_index = 1
     _, local, layer_slices = build_mappings(topology, caches, group_id=3, kv_cache_layout=layout, layerwise=True)
     for mode in ("key_range", "gva"):
-        remote = (
-            build_key_range_remote(local) if mode == "key_range" else build_gva_remote(topology, local, layer_slices)
-        )
-        size, origin = (384, 0) if mode == "key_range" else (4096, 2624)
-        # 192 bytes/layer; 7 global layers reserve 1344 bytes, aligned to a 2048-byte CP slot.
+        remote = build_key_range_remote(local) if mode == "key_range" else build_gva_remote(topology, local)
+        size, origin = (384, 0) if mode == "key_range" else (2048, 1024)
+        # The stage stores two 192-byte layers per shard, rounded up to a 1024-byte CP slot.
         for identity, segments in local.items():
             target = remote[identity[0]]
             assert target["size_bytes"] == size
@@ -346,25 +337,21 @@ def test_empty_components_layers_and_groups():
     for segments in local.values():
         assert local_lengths(segments).shape == (0,)
         assert local_addresses(segments, (0, 2)).shape == (2, 0)
-    for remote in (build_key_range_remote(local), build_gva_remote(topology, local, layer_slices)):
+    for remote in (build_key_range_remote(local), build_gva_remote(topology, local)):
         assert remote[0]["size_bytes"] == 0
         assert remote[0]["offsets"].shape == (0,)
     topology.transfer_groups[0].layers = ()
     assert build_mappings(topology, {}, group_id=3, layerwise=True) == ({}, {}, {})
-    assert build_key_range_remote({}) == build_gva_remote(topology, {}, {}) == {}
+    assert build_key_range_remote({}) == build_gva_remote(topology, {}) == {}
 
 
-def test_nonuniform_layers_are_valid_without_uniform_global_reservation():
+def test_nonuniform_layers_share_the_stage_object():
     topology, caches = make_case(layers=(0, 1))
     caches["layer1"] = tuple(tensor[..., :1] if tensor.numel() else tensor for tensor in caches["layer1"])
-    topology.config.pp_partition.global_layer_count = 4
-    _, local, layer_slices = build_mappings(topology, caches, group_id=3, layerwise=True)
+    _, local, _ = build_mappings(topology, caches, group_id=3, layerwise=True)
     remote = build_key_range_remote(local)
     assert remote[0]["size_bytes"] == 128
-    with pytest.raises(ValueError, match="uniform"):
-        build_gva_remote(topology, local, layer_slices)
-    topology.config.pp_partition.global_layer_count = None
-    remote = build_gva_remote(topology, local, layer_slices)
+    remote = build_gva_remote(topology, local)
     assert remote[0]["size_bytes"] == 128
 
 
@@ -397,21 +384,20 @@ def test_invalid_gva_slots_are_rejected(count, alignment, index):
     topology.object_shard_index = index
     _, local, layer_slices = build_mappings(topology, caches, group_id=3, layerwise=True)
     with pytest.raises(ValueError, match="Invalid remote shard"):
-        build_gva_remote(topology, local, layer_slices)
+        build_gva_remote(topology, local)
 
 
 def test_gva_reservations_compose_with_pp_and_head_partitions():
     topology, caches = make_case(pp_counts=(1, 0, 3))
-    topology.config.pp_partition.global_layer_count = 7
     topology.config.cp_partition.object_shard_count = 2
     topology.config.cp_partition.shard_alignment_bytes = 1024
     topology.object_shard_index = 1
     keys, local, layer_slices = build_mappings(topology, caches, group_id=3, layerwise=True)
-    remote = build_gva_remote(topology, local, layer_slices)
+    remote = build_gva_remote(topology, local)
     assert list(keys) == [(0, 1, 2), (0, 1, 3), (2, 1, 2), (2, 1, 3)]
     for identity, segments in local.items():
         target = remote[identity[0]]
-        # 96 bytes/layer, seven reserved layers, two aligned 1024-byte slots.
+        # Each stage stores 96 bytes per local layer in each of two aligned slots.
         assert target["size_bytes"] == 2048
         assert target["offsets"][0] == 1024
         layers = (0,) if identity[0] == 0 else (1, 2, 3)

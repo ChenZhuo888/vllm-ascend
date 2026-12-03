@@ -7,9 +7,10 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import CircularBufferSpec, MambaSpec
 
 from tests.ut.distributed.ascend_store.v1.construction_fixtures import create_scheduler, create_worker
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, KVCacheGroupSpec
+from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec as MambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1 import connector as connector_module
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1.infrastructure import (
     configuration as configuration_module,
@@ -118,7 +119,7 @@ def test_configuration_rejects_unsupported_compositions(configuration_case, extr
         "private": [attention, private],
         "private_only": [private],
     }[groups]
-    cache.kv_cache_groups = [SimpleNamespace(kv_cache_spec=spec, is_eagle_group=False) for spec in specs]
+    cache.kv_cache_groups = [KVCacheGroupSpec([f"layers.{index}.attn"], spec) for index, spec in enumerate(specs)]
     cache.transfer_group_ids = tuple(range(len(specs)))
     with pytest.raises(ValueError, match=message):
         create_scheduler(config, cache, "ipc://unused")
@@ -147,7 +148,7 @@ def test_align_state_tp_mismatch_is_rejected(configuration_case, role, peer, att
     config.model_config.get_total_num_kv_heads.return_value = 8
     state = MambaSpec(block_size=4, shapes=((2, 3),), dtypes=(torch.float32,), mamba_cache_mode="align")
     cache.kv_cache_groups = (cache.kv_cache_groups if attention_companion else []) + [
-        SimpleNamespace(kv_cache_spec=state, is_eagle_group=False)
+        KVCacheGroupSpec(["layers.1.mamba"], state)
     ]
     cache.transfer_group_ids = tuple(range(len(cache.kv_cache_groups)))
     with pytest.raises(ValueError, match="one dense transferable KV cache group"):

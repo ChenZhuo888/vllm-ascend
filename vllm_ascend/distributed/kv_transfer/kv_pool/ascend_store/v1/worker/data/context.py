@@ -71,7 +71,7 @@ def bind_context(
         if group_layers is not None:
             layers[group_id] = group_layers
             remote[group_id] = (
-                build_gva_remote(topology, group_local, group_layers)
+                build_gva_remote(topology, group_local)
                 if layerwise_access is LayerwiseAccessKind.GVA
                 else build_key_range_remote(group_local)
             )

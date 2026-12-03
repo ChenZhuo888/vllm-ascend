@@ -8,8 +8,8 @@ from dataclasses import replace
 from typing import Any
 
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec
 
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1.backend import (
     BackendSpec,
@@ -301,8 +301,6 @@ def make_topology(
         tp_rank=tp_rank,
         pcp_rank=pcp_rank,
         groups=groups,
-        stage_layer_start=0,
-        stage_layer_count=len(physical_layers),
         object_shard_index=0,
         global_rank=pcp_rank * tp_size + tp_rank if global_rank is None else global_rank,
         context_global_ranks=tuple(sorted(rank.global_rank for rank in context_ranks)),

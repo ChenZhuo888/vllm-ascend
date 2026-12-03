@@ -35,6 +35,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1.scheduler impor
     AsynchronousScheduler,
     SynchronousScheduler,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 class _RefCountBlockPool(FakeBlockPool):
@@ -794,8 +795,15 @@ def test_running_window_sources_are_not_reused_until_every_worker_releases() -> 
     )
     command = step.store.commands[0]
 
+    layout = config.group_specs[0]
+    if not vllm_version_is("0.34.0"):
+        from vllm.v1.kv_cache_interface import KVCacheGroup
+
+        layout = KVCacheGroup(
+            {"layers.0": layout}, SlidingWindowManager.config(sliding_window=layout.sliding_window), layout.block_size
+        )
     manager = SlidingWindowManager(
-        config.group_specs[0],
+        layout,
         block_pool=pool,
         enable_caching=False,
         kv_cache_group_id=0,

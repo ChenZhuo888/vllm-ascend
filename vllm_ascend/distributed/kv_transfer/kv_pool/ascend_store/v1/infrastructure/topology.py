@@ -18,7 +18,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.distributed.parallel_state import GroupCoordinator
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, ManagerConfig
 
     from .configuration import KVPoolConfig
 
@@ -37,7 +37,6 @@ class PPPartitionSpec:
     """Target key layer spans and optional global layer reservation inside each object."""
 
     target_layer_counts: tuple[int, ...] | None = None
-    global_layer_count: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +80,7 @@ class KVPoolGroupTopology:
     key_metadata: KeyMetadata
     is_eagle_group: bool = False
     uses_align_state: bool = False
+    manager_config: ManagerConfig | None = None
 
     @property
     def block_size(self) -> int:
@@ -96,8 +96,6 @@ class KVPoolTopology:
     pcp_rank: int
     groups: tuple[KVPoolGroupTopology, ...]
     transfer_groups: tuple[KVPoolGroupTopology, ...] = field(init=False)
-    stage_layer_start: int
-    stage_layer_count: int
     object_shard_index: int
     global_rank: int
     context_global_ranks: tuple[int, ...]
@@ -115,7 +113,6 @@ def resolve_worker_topology(
     kv_cache_config: KVCacheConfig,
     config: KVPoolConfig,
 ) -> KVPoolTopology:
-    parallel_config = vllm_config.parallel_config
     model_config = vllm_config.model_config
     tp_group = get_tp_group()
     tp_rank = tp_group.rank_in_group
@@ -155,22 +152,14 @@ def resolve_worker_topology(
                 ),
                 is_eagle_group=group_id in config.eagle_group_ids,
                 uses_align_state=uses_align_state,
+                manager_config=config.group_manager_configs[group_id] if config.group_manager_configs else None,
             )
         )
-    stage_start = stage_count = 0
-    if config.pp_partition.global_layer_count is not None:
-        stage_start, stage_end = model_config.get_layers_start_end_indices(parallel_config)
-        physical_layer_count = len(
-            {layer.physical_layer_id for group_id in config.transfer_group_ids for layer in groups[group_id].layers}
-        )
-        stage_count = max(stage_end - stage_start, physical_layer_count)
     return KVPoolTopology(
         config=config,
         tp_rank=tp_rank,
         pcp_rank=pcp_rank,
         groups=tuple(groups),
-        stage_layer_start=stage_start,
-        stage_layer_count=stage_count,
         object_shard_index=dcp_rank if config.cp_partition.object_shard_count > 1 else 0,
         global_rank=tp_group.ranks[tp_rank],
         context_global_ranks=tuple(rank.global_rank for rank in context_ranks),

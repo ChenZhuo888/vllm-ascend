@@ -5,8 +5,9 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec as MambaSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata
 
@@ -78,7 +79,7 @@ def make_case(
     )
     topology = SimpleNamespace(
         config=SimpleNamespace(
-            pp_partition=SimpleNamespace(global_layer_count=None, target_layer_counts=pp_layer_counts),
+            pp_partition=SimpleNamespace(target_layer_counts=pp_layer_counts),
             cp_partition=SimpleNamespace(object_shard_count=1, shard_alignment_bytes=1, dcp_size=1, pcp_size=1),
             hash_block_size=block_size,
             pp_size=pp_size,
@@ -90,8 +91,6 @@ def make_case(
                 key_slices_per_rank=head_slices or 1,
             ),
         ),
-        stage_layer_start=0,
-        stage_layer_count=len(layers),
         object_shard_index=0,
         transfer_groups=(group,),
         groups=(group,),

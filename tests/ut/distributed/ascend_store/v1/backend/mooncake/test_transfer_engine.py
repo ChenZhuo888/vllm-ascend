@@ -79,7 +79,7 @@ def test_legacy_registration_survives_v1_release(legacy_first):
     native.unregister_memory.assert_called_once_with(100)
     legacy_native.register_memory.assert_called_once_with(100, 10)
     legacy_native.unregister_memory.assert_not_called()
-    assert legacy.is_register_buffer
+    assert legacy.registered_buffers == [(100, 10)]
     assert not hasattr(legacy, "acquire_registration")
 
 

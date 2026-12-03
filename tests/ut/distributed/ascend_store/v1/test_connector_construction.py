@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import CircularBufferSpec, FullAttentionSpec, MLAAttentionSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from tests.ut.distributed.ascend_store.v1.construction_fixtures import create_scheduler, create_worker
 from tests.ut.distributed.ascend_store.v1.helpers import (
@@ -32,6 +32,7 @@ from tests.ut.distributed.ascend_store.v1.scheduler.fixtures import (
     make_request,
     new_request_data,
 )
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, SlidingWindowSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1 import backend as backend_module
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1 import connector as connector_module
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1.backend import BackendSpec, LayerwiseAccessKind
@@ -44,6 +45,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1.protocol.messag
     RangeStoreCommand,
     StoreSourceReleaseMetadata,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 def test_missing_layerwise_data_plane_is_rejected_before_backend_creation(monkeypatch) -> None:
@@ -499,7 +501,8 @@ def test_speculative_factories_follow_upstream_eagle_policy(
     scheduler = create_scheduler(config, cache, "unused")
     worker = create_worker(config, cache)
     try:
-        assert scheduler.get_num_new_matched_tokens(make_request(prompt_tokens=8), 0) == (4 if use_eagle else 7, False)
+        expected = 4 if use_eagle and vllm_version_is("0.34.0") else 7
+        assert scheduler.get_num_new_matched_tokens(make_request(prompt_tokens=8), 0) == (expected, False)
         assert worker._coordinator.group_ids == tuple(range(group_count))
         assert worker._coordinator.retention_interval == 32
     finally:
@@ -511,7 +514,6 @@ def test_speculative_factories_follow_upstream_eagle_policy(
 def test_private_groups_are_projected_out_of_scheduler_worker_and_backend(configuration_case, monkeypatch) -> None:
     monkeypatch.setattr(connector_module, "resolve_backend_spec", lambda _name: object())
     monkeypatch.setattr(configuration.kv_cache_utils, "resolve_kv_cache_block_sizes", lambda *_args: (4, 4))
-    monkeypatch.setattr(configuration, "resolve_dcp_kv_cache_spec", lambda spec, _size: spec)
     monkeypatch.setattr(topology_module, "get_tp_group", lambda: SimpleNamespace(rank_in_group=0, ranks=[0]))
     monkeypatch.setattr(topology_module, "get_pp_group", lambda: SimpleNamespace(rank_in_group=0))
     monkeypatch.setattr(

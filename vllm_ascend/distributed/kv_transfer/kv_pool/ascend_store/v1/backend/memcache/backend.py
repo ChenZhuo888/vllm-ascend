@@ -15,8 +15,8 @@ from vllm.logger import logger
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
     MEMCACHE_THREAD_START_WAIT_S,
     MmcDirect,
+    _get_memcache_protocol,
     _inject_device_ub_qos,
-    _is_device_sdma,
     _validate_device_ub_qos,
 )
 
@@ -52,7 +52,7 @@ class MemcacheBackend:
         _validate_device_ub_qos()
         self.device_id = torch.npu.current_device() if device_id is None else device_id
         self._init_bm = init_bm
-        self._lazy_init = lazy_init and _is_device_sdma()
+        self._lazy_init = lazy_init and _get_memcache_protocol() == "device_sdma"
         self._dp_init_barrier = dp_init_barrier and parallel_config.data_parallel_size > 1 and not self._lazy_init
 
         self._store: Any | None = None

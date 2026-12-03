@@ -23,23 +23,19 @@ from contextlib import contextmanager
 import torch
 
 _lock = threading.RLock()
+_attention_load_gate: AttentionLoadGate | None = None
 _attention_compute_start_gate: AttentionComputeStartGate | None = None
 
 
-class AttentionComputeStartGate:
-    """Gate that opens when the compute stream reaches attention.
+class AttentionLoadGate:
+    """Release future-layer loads after the current layer's load has completed.
 
-    The attention worker records an NPU event immediately before submitting the
-    attention op. MemCache worker threads wait for that event to complete before
-    submitting H2D/L2G work, so transfer starts when the compute stream is
-    actually at the attention boundary rather than merely after the Python call
-    site was reached.
+    MemCache worker threads wait for this compute-stream event before starting
+    the next layer's H2D/L2G transfer.
     """
 
     def __init__(self) -> None:
         self._condition = threading.Condition()
-        self.on_start: Callable[[], None] | None = None
-        self.on_finish: Callable[[], None] | None = None
         self._event: torch.npu.Event | None = None
         self._cancelled = False
 
@@ -48,25 +44,15 @@ class AttentionComputeStartGate:
         stream: torch.npu.Stream | None = None,
     ) -> None:
         with self._condition:
-            if self._cancelled:
-                return
-        stream = stream or torch.npu.current_stream()
-        event = torch.npu.Event()
-        event.record(stream)
-        with self._condition:
-            if self._event is None and not self._cancelled:
+            if self._event is None:
+                event = torch.npu.Event()
+                event.record(stream or torch.npu.current_stream())
                 self._event = event
                 self._condition.notify_all()
-                if self.on_start is not None:
-                    self.on_start()
 
     def cancel(self) -> None:
         """Release gated tasks after their caller has set its transfer abort flag."""
-        with self._condition:
-            self._cancelled = True
-            self.on_start = None
-            self.on_finish = None
-            self._condition.notify_all()
+        self.record()
 
     def wait(self, timeout: float = 10.0) -> bool:
         with self._condition:
@@ -82,13 +68,56 @@ class AttentionComputeStartGate:
         return True
 
 
-def reset_attention_compute_start_gate() -> AttentionComputeStartGate:
-    """Create a new per-layer gate for MemCache work.
+class AttentionComputeStartGate(AttentionLoadGate):
+    """Start V1 transfers at the attention boundary."""
 
-    Layerwise prefetch tasks keep a reference to the gate that was current when
-    they were submitted. The attention path opens that same gate when attention
-    compute is about to be launched.
-    """
+    def __init__(self) -> None:
+        super().__init__()
+        self.on_start: Callable[[], None] | None = None
+        self.on_finish: Callable[[], None] | None = None
+
+    def record(self, stream: torch.npu.Stream | None = None) -> None:
+        with self._condition:
+            if self._event is None and not self._cancelled:
+                super().record(stream)
+                if self.on_start is not None:
+                    self.on_start()
+
+    def cancel(self) -> None:
+        """Release host waiters even when device event recording has failed."""
+        with self._condition:
+            self._cancelled = True
+            self.on_start = None
+            self.on_finish = None
+            self._condition.notify_all()
+
+
+def reset_attention_load_gate() -> AttentionLoadGate:
+    """Create a per-layer load gate for future-layer prefetch tasks."""
+    global _attention_load_gate
+    load_gate = AttentionLoadGate()
+    with _lock:
+        _attention_load_gate = load_gate
+    return load_gate
+
+
+def get_attention_load_gate() -> AttentionLoadGate:
+    with _lock:
+        gate = _attention_load_gate
+    if gate is None:
+        gate = reset_attention_load_gate()
+    return gate
+
+
+def record_attention_load_kv() -> None:
+    """Allow future-layer loads after the current layer's load has completed."""
+    with _lock:
+        gate = _attention_load_gate
+    if gate is not None:
+        gate.record()
+
+
+def reset_attention_compute_start_gate() -> AttentionComputeStartGate:
     global _attention_compute_start_gate
     gate = AttentionComputeStartGate()
     with _lock:
@@ -96,38 +125,21 @@ def reset_attention_compute_start_gate() -> AttentionComputeStartGate:
     return gate
 
 
-def get_attention_compute_start_gate() -> AttentionComputeStartGate:
-    with _lock:
-        gate = _attention_compute_start_gate
-    if gate is None:
-        gate = reset_attention_compute_start_gate()
-    return gate
-
-
-def record_attention_compute_start() -> None:
-    """Record the compute-stream boundary immediately before attention."""
-    with _lock:
-        gate = _attention_compute_start_gate
-    if gate is not None:
-        gate.record()
-
-
 @contextmanager
 def attention_transfer_window():
-    """Run the configured transfer completion policy after attention submission.
-
-    The event is recorded after cache writes and any preceding collectives. The
-    host then submits the attention kernel. The registered connector callback
-    decides whether to drain, bound, or retain its asynchronous transfer work.
-    """
+    """Release future-layer prefetches and V1 compute-gated transfers."""
     with _lock:
-        gate = _attention_compute_start_gate
-    if gate is None:
+        load_gate = _attention_load_gate
+        compute_gate = _attention_compute_start_gate
+    if load_gate is not None:
+        load_gate.record()
+    if compute_gate is None:
         yield
         return
     try:
-        gate.record()
+        compute_gate.record()
         yield
     finally:
-        if gate.on_finish is not None:
-            gate.on_finish()
+        on_finish = compute_gate.on_finish
+        if on_finish is not None:
+            on_finish()

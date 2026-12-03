@@ -9,11 +9,16 @@ from typing import TYPE_CHECKING, TypeVar, cast
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
-from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+
+from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
 
 from ..infrastructure.configuration import KVPoolConfig
-from ..infrastructure.coordinator import checkpoint_companion_indices, store_block_range, store_group_mask
+from ..infrastructure.coordinator import (
+    checkpoint_companion_indices,
+    resolve_cache_manager,
+    store_block_range,
+    store_group_mask,
+)
 from ..protocol.messages import (
     CheckpointStoreCommand,
     RangeStoreCommand,
@@ -181,9 +186,9 @@ class StoreSourceLeases:
         for group_id, spec in effective_specs:
             if group_id in config.align_state_group_ids:
                 continue
-            manager_cls = KVCacheSpecRegistry.get_manager_class(spec)
-            if manager_cls is None:
-                raise ValueError(f"No vLLM KV cache manager is registered for {type(spec).__name__}")
+            manager_cls, manager_config = resolve_cache_manager(
+                spec, config.group_manager_configs[group_id] if config.group_manager_configs else None
+            )
             # Full-attention managers retain every page until request release.
             # R-SWA and custom managers may inherit FullAttentionSpec but recycle
             # pages: use the registered manager's reclamation behavior, not its spec name.
@@ -194,7 +199,7 @@ class StoreSourceLeases:
             )
             if not retains_request_blocks:
                 use_eagle = spec in eagle_specs or (config.use_eagle and not eagle_specs)
-                self._recycling_groups.append((group_id, spec, manager_cls, use_eagle))
+                self._recycling_groups.append((group_id, spec, manager_cls, manager_config, use_eagle))
 
     def bind_block_pool(self, block_pool: BlockPool) -> None:
         self._block_pool = block_pool
@@ -300,7 +305,7 @@ class StoreSourceLeases:
                     )
                     source_ids.extend(block_ids[index] for index in indices)
         else:
-            for group_id, spec, manager_cls, use_eagle in self._recycling_groups:
+            for group_id, spec, manager_cls, manager_config, use_eagle in self._recycling_groups:
                 block_ids = command.block_ids_by_group[group_id]
                 hash_count = len(command.block_hashes) // (spec.block_size // self._config.hash_block_size)
                 indices = store_block_range(
@@ -321,6 +326,7 @@ class StoreSourceLeases:
                     alignment_tokens=self._config.cache_transfer_granularity,
                     use_eagle=use_eagle,
                     retention_interval=self._config.retention_interval,
+                    manager_config=manager_config,
                     start_block=indices.start,
                 )
                 if mask is None:

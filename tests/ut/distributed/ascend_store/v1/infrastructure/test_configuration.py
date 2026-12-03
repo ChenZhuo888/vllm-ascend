@@ -1,12 +1,11 @@
 """Configuration normalization and support boundaries, before process-local binding."""
 
 from dataclasses import replace
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from vllm.v1.kv_cache_interface import CircularBufferSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs
 
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1.infrastructure import configuration as resolve
 
 
@@ -72,8 +71,8 @@ def test_request_hash_granularity_comes_from_vllm(configuration_case, monkeypatc
     config.parallel_config.decode_context_parallel_size = 2
     original = cache.kv_cache_groups[0].kv_cache_spec
     specs = tuple(replace(original, block_size=size) for size in (16, 32))
-    cache.kv_cache_groups = [SimpleNamespace(kv_cache_spec=spec, is_eagle_group=False) for spec in specs]
-    effective_specs = tuple(resolve.resolve_dcp_kv_cache_spec(spec, 2) for spec in specs)
+    cache.kv_cache_groups = [KVCacheGroupSpec([f"layers.{index}.attn"], spec) for index, spec in enumerate(specs)]
+    effective_specs = tuple(replace(spec, block_size=spec.block_size * 2) for spec in specs)
     upstream_resolver = Mock(return_value=(64, hash_size))
     monkeypatch.setattr(resolve.kv_cache_utils, "resolve_kv_cache_block_sizes", upstream_resolver)
 

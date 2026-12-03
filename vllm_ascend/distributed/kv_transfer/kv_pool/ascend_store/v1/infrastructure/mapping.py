@@ -28,9 +28,9 @@ from typing import TYPE_CHECKING, NamedTuple, TypeAlias, TypedDict
 import numpy as np
 import torch
 from numpy.typing import NDArray
-from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import MambaSpec
 
-from vllm_ascend.core.kv_cache_interface import get_storage_block_size
+from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheSpec
@@ -316,7 +316,7 @@ def _kernel_blocks_per_group(tensor: torch.Tensor, spec: KVCacheSpec, token_axis
         return 1
     # Match the runner's storage-row units, not logical tokens: compressed MLA
     # can store fewer rows per manager block. Tensor rows expose the kernel size.
-    storage_rows = get_storage_block_size(spec)
+    storage_rows = spec.num_states
     scale, remainder = divmod(storage_rows, tensor.shape[token_axis])
     if remainder or scale <= 0:
         raise ValueError("Kernel rows must divide the group's storage block size")
@@ -479,8 +479,8 @@ def build_key_range_remote(local: LocalTable) -> RemoteTable:
     return remote
 
 
-def build_gva_remote(topology: KVPoolTopology, local: LocalTable, layer_slices: LayerTable) -> RemoteTable:
-    """Reserve global layers and aligned CP slots once per PP, without resolving GVA bases.
+def build_gva_remote(topology: KVPoolTopology, local: LocalTable) -> RemoteTable:
+    """Reserve aligned CP slots within each pipeline stage's GVA object.
 
     Input tables must come from the same layerwise binding of one group. Runtime
     object bases remain owned by Backend sessions and are not part of this layout.
@@ -490,12 +490,7 @@ def build_gva_remote(topology: KVPoolTopology, local: LocalTable, layer_slices: 
         if pp_rank in remote:
             continue
         boundaries = _segment_byte_boundaries(segments["lengths"], len(segments["bases"]))
-        layer_spans = layer_slices[pp_rank]
-        if topology.config.pp_partition.global_layer_count is not None:
-            layer_sizes = {int(boundaries[span.stop]) - int(boundaries[span.start]) for span in layer_spans.values()}
-            if len(layer_sizes) > 1:
-                raise ValueError("Global layer spans require uniform per-layer payloads")
-        size, origin = _gva_object_span(topology, int(boundaries[-1]), len(layer_spans))
+        size, origin = _gva_object_span(topology, int(boundaries[-1]))
         offsets = boundaries[:-1]
         if origin:
             offsets += np.uint64(origin)
@@ -514,23 +509,14 @@ def _segment_byte_boundaries(lengths: UInt64Array, segment_count: int) -> UInt64
     return boundaries
 
 
-def _gva_object_span(topology: KVPoolTopology, payload_bytes: int, layer_count: int) -> tuple[int, int]:
-    shard_bytes, origin = payload_bytes, 0
-    global_layers = topology.config.pp_partition.global_layer_count
-    if global_layers is not None:
-        reserved_layers = max(global_layers, topology.stage_layer_count, layer_count)
-        if topology.stage_layer_start < 0 or topology.stage_layer_start + layer_count > reserved_layers:
-            raise ValueError("Stage payload exceeds the reserved global layer span")
-        bytes_per_layer = payload_bytes // layer_count
-        shard_bytes = reserved_layers * bytes_per_layer
-        origin = topology.stage_layer_start * bytes_per_layer
+def _gva_object_span(topology: KVPoolTopology, payload_bytes: int) -> tuple[int, int]:
     count = topology.config.cp_partition.object_shard_count
     alignment = topology.config.cp_partition.shard_alignment_bytes
     shard_index = topology.object_shard_index
     if count <= 0 or alignment <= 0 or not 0 <= shard_index < count:
         raise ValueError("Invalid remote shard count, alignment or index")
-    shard_stride = ((shard_bytes + alignment - 1) // alignment) * alignment
-    return count * shard_stride, origin + shard_index * shard_stride
+    shard_stride = ((payload_bytes + alignment - 1) // alignment) * alignment
+    return count * shard_stride, shard_index * shard_stride
 
 
 # ========================

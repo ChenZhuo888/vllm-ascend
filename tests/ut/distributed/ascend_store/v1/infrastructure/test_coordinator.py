@@ -8,13 +8,13 @@ import numpy as np
 import pytest
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import ChunkedLocalAttentionSpec, FullAttentionSpec, MambaSpec
-from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
 from tests.ut.distributed.ascend_store.v1.align_state_fixtures import make_sparse_group_topology
 from tests.ut.distributed.ascend_store.v1.helpers import (
     make_topology,
 )
+from vllm_ascend.core.kv_cache_compat import ChunkedLocalAttentionSpec, FullAttentionSpec, KVCacheSpecRegistry
+from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec as MambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1.infrastructure.coordinator import (
     Coordinator,
     ReachablePrefix,
@@ -27,6 +27,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1.infrastructure.
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1.protocol.messages import (
     TailKeyBoundary,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.mark.parametrize(
@@ -65,9 +66,17 @@ def test_coordinator_rejects_runtime_observation_shape_mismatches(group_ids) -> 
 
 
 def test_coordinator_rejects_unregistered_manager_during_binding(monkeypatch) -> None:
-    monkeypatch.setattr(KVCacheSpecRegistry, "get_manager_class", lambda _spec: None)
-    with pytest.raises(ValueError, match="No vLLM KV cache manager is registered"):
-        Coordinator(make_topology(group_ids=(0, 1)).transfer_groups, 4, 4, 64)
+    groups = make_topology(group_ids=(0, 1)).transfer_groups
+    if vllm_version_is("0.34.0"):
+        monkeypatch.setattr(KVCacheSpecRegistry, "get_manager_class", lambda _spec: None)
+        with pytest.raises(ValueError, match="No vLLM KV cache manager is registered"):
+            Coordinator(groups, 4, 4, 64)
+    else:
+        from vllm.v1.kv_cache_interface import KVCacheSpec
+
+        unsupported = replace(groups[0], kv_cache_spec=KVCacheSpec(block_size=4))
+        with pytest.raises(TypeError, match="Unsupported legacy KV cache spec"):
+            Coordinator((unsupported,), 4, 4, 64)
 
 
 @pytest.mark.parametrize("local_end,end_token,expected_end", ((0, 16, 8), (8, 16, 8), (12, 16, 16), (12, 14, 12)))
@@ -87,8 +96,12 @@ def test_full_attention_honors_custom_registered_manager(monkeypatch) -> None:
         def find_longest_cache_hit(cls, **kwargs):
             return tuple([] for _ in kwargs["kv_cache_group_ids"]), 0
 
-    monkeypatch.setattr(KVCacheSpecRegistry, "get_manager_class", lambda _spec: NoReuseManager)
-    coordinator = Coordinator(make_topology().transfer_groups, 4, 4, 64)
+    groups = make_topology().transfer_groups
+    if vllm_version_is("0.34.0"):
+        monkeypatch.setattr(KVCacheSpecRegistry, "get_manager_class", lambda _spec: NoReuseManager)
+    else:
+        groups = (replace(groups[0], manager_config=NoReuseManager.config()),)
+    coordinator = Coordinator(groups, 4, 4, 64)
     rows = lookup_chunk_ranges(4, (b"a",), block_size=4, hash_block_size=4)
     assert coordinator.resolve_available_end(0, 4, (b"a",), ((rows, (True,)),)) == ReachablePrefix(0)
     with pytest.raises(ValueError, match="cannot cover the confirmed Load endpoint"):

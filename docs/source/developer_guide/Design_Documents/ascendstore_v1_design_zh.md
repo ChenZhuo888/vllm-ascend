@@ -439,7 +439,7 @@ A 的第一段 [0,4) → B [4,16) → A 的第二段 [16,20)
 | --- | --- |
 | Bulk | 选择对象的完整 Local 段序列，按 Key 传输 |
 | Layerwise / KeyRange | 根据 Layer 索引选择本层段，沿用其在完整对象中的 Remote 偏移 |
-| Layerwise / GVA | 选择本层段，在 Remote 偏移上叠加本次对象会话基址；对象布局包含配置确定的全局层预留、上下文槽位和对齐 |
+| Layerwise / GVA | 选择本层段，在 Remote 偏移上叠加本次对象会话基址；每个 PP 阶段的对象按本阶段的数据量划分并对齐上下文槽位 |
 
 Service 提供已绑定 Key 与归属的 Selection，Transfer 按所选 Block ID 批量计算地址并组织参数，Backend 执行复制并管理对象会话。Lookup 的 Key 模板按完整远端分区集合建立，可以查询本 rank 以外的分区。
 

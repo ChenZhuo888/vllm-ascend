@@ -4,8 +4,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from vllm.v1.kv_cache_interface import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1.infrastructure import configuration
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1.infrastructure import topology as topology_module
@@ -24,9 +24,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.v1.infrastructure.
     (
         ("mooncake", True, 1, 1, PPPartitionSpec(), CPPartitionSpec()),
         ("memcache", False, 2, 1, PPPartitionSpec(), CPPartitionSpec(1, 2)),
-        ("memcache", True, 2, 4, PPPartitionSpec(None, 4), CPPartitionSpec(1, 2)),
-        ("memcache", True, 2, 1, PPPartitionSpec(None, 4), CPPartitionSpec(1, 2, 2, 2 * 1024 * 1024)),
-        ("memcache", True, 4, 2, PPPartitionSpec(None, 4), CPPartitionSpec(1, 4, 4, 2 * 1024 * 1024)),
+        ("memcache", True, 2, 4, PPPartitionSpec(), CPPartitionSpec(1, 2)),
+        ("memcache", True, 2, 1, PPPartitionSpec(), CPPartitionSpec(1, 2, 2, 2 * 1024 * 1024)),
+        ("memcache", True, 4, 2, PPPartitionSpec(), CPPartitionSpec(1, 4, 4, 2 * 1024 * 1024)),
     ),
 )
 def test_admission_resolves_specs_without_rank_or_native_client(
@@ -59,19 +59,22 @@ def test_pcp_does_not_multiply_the_wire_formats_reserved_dcp_slots(configuration
     pp, cp = configuration.resolve_object_partitions(
         config, "memcache", use_layerwise=True, put_step=2, target_layer_counts=None
     )
-    assert pp == PPPartitionSpec(global_layer_count=4)
+    assert pp == PPPartitionSpec()
     assert cp == CPPartitionSpec(3, 2, 2, 2 * 1024 * 1024)
 
 
 @pytest.mark.parametrize(
-    "layer_names,stage_count",
+    "layer_names,physical_layers",
     (
-        (["model.layers.3", "model.layers.4"], 4),
-        (["model.layers.3.k", "model.layers.3.v", "model.layers.4", "model.layers.5", "model.layers.6", "mtp.0"], 5),
+        (["model.layers.3", "model.layers.4"], (3, 4)),
+        (
+            ["model.layers.3.k", "model.layers.3.v", "model.layers.4", "model.layers.5", "model.layers.6", "mtp.0"],
+            (3, 4, 5, 6, 7),
+        ),
     ),
 )
 def test_local_topology_binds_stage_context_and_explicit_collective_members(
-    configuration_case, monkeypatch, layer_names, stage_count
+    configuration_case, monkeypatch, layer_names, physical_layers
 ):
     config, cache = configuration_case
     config.kv_transfer_config.kv_connector_extra_config.update(backend="memcache", use_layerwise=True)
@@ -80,7 +83,7 @@ def test_local_topology_binds_stage_context_and_explicit_collective_members(
     config.parallel_config.decode_context_parallel_size = 2
     config.model_config.get_total_num_kv_heads.return_value = 1
     config.model_config.get_total_num_hidden_layers = lambda: 7
-    config.model_config.get_layers_start_end_indices = Mock(return_value=(3, 7))
+    config.model_config.get_layers_start_end_indices = Mock(side_effect=AssertionError("unused global span"))
     config.model_config.get_num_layers = Mock(side_effect=AssertionError("duplicate PP range query"))
     cache.kv_cache_groups[0].layer_names = layer_names
     admitted = configuration.resolve_kv_pool_config(config, cache)
@@ -98,7 +101,8 @@ def test_local_topology_binds_stage_context_and_explicit_collective_members(
     assert topology.config.tp_partition == admitted.tp_partition
     assert topology.config.pp_partition == admitted.pp_partition
     assert topology.config.cp_partition == admitted.cp_partition
-    assert (topology.stage_layer_start, topology.stage_layer_count, topology.object_shard_index) == (3, stage_count, 1)
+    assert tuple(layer.physical_layer_id for layer in topology.groups[0].layers) == physical_layers
+    assert topology.object_shard_index == 1
     assert topology.global_rank == 11
     assert topology.context_global_ranks == (8, 9, 10, 11)
     assert topology.context_replica_groups == ((8, 10), (9, 11))
@@ -204,7 +208,7 @@ def test_cache_family_uses_specs_without_model_fallback(configuration_case, monk
             head_size=16,
             dtype=attention.dtype,
             sliding_window=16,
-            compress_ratio=ratio,
+            tokens_per_state=ratio,
         )
         for index, ratio in enumerate(ratios)
     }
@@ -223,4 +227,3 @@ def test_cache_family_uses_specs_without_model_fallback(configuration_case, monk
     topology = topology_module.resolve_worker_topology(config, cache, admitted)
 
     assert topology.transfer_groups[0].key_metadata.cache_family == expected
-    assert (topology.stage_layer_start, topology.stage_layer_count) == (0, 0)
