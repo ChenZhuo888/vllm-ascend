@@ -150,7 +150,7 @@ class TestPoolConnector(TestCase):
             self.assertFalse(scheduler.has_pending_push_work())
 
     def test_reset_is_only_available_on_whole_mooncake_scheduler(self):
-        cases = (
+        cases: tuple[tuple[KVConnectorRole, dict[str, str | bool], bool | None], ...] = (
             (KVConnectorRole.WORKER, {}, None),
             (KVConnectorRole.SCHEDULER, {"backend": "memcache"}, None),
             (KVConnectorRole.SCHEDULER, {"use_layerwise": True}, False),

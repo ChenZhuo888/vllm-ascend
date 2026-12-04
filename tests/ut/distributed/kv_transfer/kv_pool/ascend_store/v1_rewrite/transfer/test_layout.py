@@ -36,7 +36,7 @@ class TestLayout(TestCase):
         self.assertEqual(local.draft_layers, (4,))
         for head, entry in enumerate(local.entries[0]):
             self.assertEqual(layout.object_key(entry, b"\xab"), lookup[0][head][0] + "ab")
-            expected = []
+            expected: list[tuple[int, int, int]] = []
             for layer, name in ((3, target), (4, draft)):
                 raw = buffers[name]
                 segments = tuple((raw[2, token, head].data_ptr(), 2, len(expected) * 2 + token * 2) for token in (0, 1))

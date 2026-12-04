@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+from collections.abc import Mapping
 from types import SimpleNamespace
+from typing import Any
 from unittest import TestCase
 from unittest.mock import Mock, call, patch
 
@@ -19,7 +21,7 @@ class TestKVPoolWorker(TestCase):
             layers={i: slice(i, i + 1) for i in range(layers)},
             size_bytes=16 * layers,
         )
-        entries = {0: (dict(entry, can_store=True),)}
+        entries: dict[int, tuple[Mapping[str, Any], ...]] = {0: (dict(entry, can_store=True),)}
         if stages > 1:
             entries[0] = tuple(
                 dict(

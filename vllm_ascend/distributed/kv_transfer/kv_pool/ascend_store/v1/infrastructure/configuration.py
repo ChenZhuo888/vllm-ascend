@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -174,7 +175,8 @@ def _resolve_dcp_layout(spec: KVCacheSpec, dcp_size: int) -> KVCacheSpec:
         return spec
     block_size = spec.block_size * dcp_size
     if isinstance(spec, UniformTypeKVCacheSpecs):
-        return replace(
+        # block_size is inherited from vLLM's KVCacheSpec, which mypy skips in CI.
+        return replace(  # type: ignore[call-arg]
             spec,
             block_size=block_size,
             kv_cache_specs={
@@ -233,6 +235,7 @@ def _resolve_transfer_group_ids(kv_cache_config: KVCacheConfig) -> tuple[int, ..
 def kv_cache_spec_uses_align_state(kv_cache_spec: KVCacheSpec) -> bool:
     """Whether an upstream cache spec contains mutable Mamba align state."""
 
+    specs: Iterable[KVCacheSpec]
     if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
         specs = kv_cache_spec.kv_cache_specs.values()
     else:
@@ -453,6 +456,7 @@ def _uses_layerwise_buffer_reuse(
 def _kv_cache_spec_contains_mamba(kv_cache_spec: KVCacheSpec) -> bool:
     """Whether a cache group contains any recurrent Mamba state."""
 
+    specs: Iterable[KVCacheSpec]
     if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
         specs = kv_cache_spec.kv_cache_specs.values()
     else:
